@@ -4,6 +4,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, get_datetime, get_url,format_date, get_time
 from datetime import datetime, timedelta
+from mobile_app_360ithub.custom_shift_type import resolve_active_shift
 
 
 
@@ -118,11 +119,15 @@ class CustomAttendanceRequest(AttendanceRequest):
 
     
 def validate(doc, method):
+    # frappe.log_error("Custom Attendance Request Validate Triggered", "Custom Attendance Request Validation")
     # 1. Strictly enforce single day on the backend
     if doc.from_date:
         doc.to_date = doc.from_date
         if doc.half_day:
             doc.half_day_date = doc.from_date
+
+    resp = resolve_active_shift(doc.employee, doc.from_date, False)
+    doc.shift = resp
 
 
 
@@ -147,6 +152,7 @@ def before_submit(doc, method):
 
     if not doc.custom_check_in_time or not doc.custom_check_out_time:
         frappe.throw(_("Check-in and Check-out times are mandatory for submission."))
+
 
 def on_submit(doc, method):
     """
@@ -219,15 +225,10 @@ def on_submit(doc, method):
         early_exit = 0
         shift_name = None
 
-        try:
+        
             # Attempt to use HRMS's official shift assignment fetcher
-            from hrms.hr.doctype.shift_assignment.shift_assignment import get_employee_shift
-            shift_details = get_employee_shift(att.employee, att.attendance_date, True)
-            if shift_details:
-                shift_name = shift_details.shift_type.name
-        except Exception:
-            # Robust fallback: Use default shift on Employee master
-            shift_name = frappe.db.get_value("Employee", att.employee, "default_shift")
+        
+        shift_name = resolve_active_shift(att.employee, doc.from_date, False)
 
         if shift_name:
             shift = frappe.get_doc("Shift Type", shift_name)
@@ -254,6 +255,8 @@ def on_submit(doc, method):
                     allowed_out_dt = expected_out_dt - timedelta(minutes=grace_mins)
                     if out_dt < allowed_out_dt:
                         early_exit = 1
+        else:
+            frappe.throw(_("No active shift found for employee {0} on {1}").format(att.employee, att.attendance_date))
 
         frappe.db.set_value("Attendance", att.name, {
             "in_time": in_datetime_str,
@@ -345,7 +348,7 @@ def fix_checkin_skip_logic(doc):
 @frappe.whitelist()
 def get_hr_admin_roles():
     """
-    Returns the list of authorized HR admin roles from Clarity Admin Settings.
+    Returns the list of authorized HR admin roles from Mobile App Admin Settings.
     Bypasses UI role permission restrictions.
     """
     try:

@@ -40,6 +40,10 @@ def get_columns():
     ]
 
 def get_data(filters):
+    # 1. Fetch the "No Punch Needed" shift from your Admin Settings
+    settings = frappe.get_single("Mobile App Admin Settings")
+    no_punch_shift = settings.shift_type if settings.auto_mark_attendance else None
+
     conditions = " WHERE emp.status = 'Active' AND att.docstatus = 1"
     params = {}
 
@@ -64,7 +68,6 @@ def get_data(filters):
         conditions += " AND att.status = %(status)s"
         params["status"] = filters["status"]
 
-    # Joined tabShift Type directly to prevent the N+1 Query issue
     attendance_query = f"""
         SELECT 
             emp.name AS employee,
@@ -96,8 +99,6 @@ def get_data(filters):
         return []
 
     attendance_ids = tuple(d["attendance_id"] for d in attendance_data)
-    
-    # Fetch all relevant Checkin Logs in one go
     checkin_query = """
         SELECT ec.employee, ec.time, ec.log_type, ec.attendance
         FROM `tabEmployee Checkin` ec
@@ -106,79 +107,69 @@ def get_data(filters):
     """
     checkin_logs = frappe.db.sql(checkin_query, {"attendance_ids": attendance_ids}, as_dict=True)
 
-    # Map logs to attendance ID
     checkin_map = frappe._dict()
     for log in checkin_logs:
         checkin_map.setdefault(log.attendance,[]).append(log)
 
-    # Process all calculations in a SINGLE loop
     for record in attendance_data:
         attendance_id = record["attendance_id"]
         
-        # 1. Calculate Break Hours
+        # --- EXPERT FIX: SHOW SHIFT NAME IN VARIANCE INSTEAD OF HARDCODED TEXT ---
+        if no_punch_shift and record.get("shift") == no_punch_shift:
+            # Dynamically get the shift name from the record
+            shift_display_name = record.get("shift") or "No Punch Needed"
+            
+            record["actual_working_hours"] = "-"
+            record["shift_hours"] = "-"
+            record["total_break_hours"] = "-"
+            # Display the shift name in the Variance column
+            record["variance_hours"] = f"<span style='color:#7f8c8d;font-style:italic;'>{shift_display_name}</span>"
+            continue 
+
+        # --- Standard Calculation Logic for other shifts ---
         break_seconds = 0
+        # ... (rest of your existing break and working hours calculation code)
         if attendance_id in checkin_map:
             logs = checkin_map[attendance_id]
             last_out_time = None
-
             for log in logs:
                 if log.log_type == "OUT":
                     last_out_time = log.time
                 elif log.log_type == "IN" and last_out_time:
-                    # direct datetime subtraction
                     break_seconds += (log.time - last_out_time).total_seconds()
                     last_out_time = None
                     
         record["total_break_hours"] = format_break_hours(break_seconds)
 
-        # ✅ Get login/logout
         first_login = record.get("first_login")
         last_logout = record.get("last_logout")
-
-        # Convert to datetime safely
         actual_seconds = 0
-
         if first_login and last_logout:
             actual_seconds = (last_logout - first_login).total_seconds()
 
-        # Subtract break
-        break_hours_str = record.get("total_break_hours") or "0h 0m"
-
-        # Convert "Xh Ym" → seconds
+        # Convert "Xh Ym" back to seconds for math
         import re
-        match = re.match(r"(\d+)h\s*(\d+)m", break_hours_str)
-        if match:
-            bh = int(match.group(1))
-            bm = int(match.group(2))
-            break_seconds = bh * 3600 + bm * 60
-        else:
-            break_seconds = 0
-
-        # Final actual working
-        actual_seconds = actual_seconds - break_seconds
-
+        match = re.match(r"(\d+)h\s*(\d+)m", record["total_break_hours"])
+        calc_break = (int(match.group(1)) * 3600 + int(match.group(2)) * 60) if match else 0
+        
+        actual_seconds = actual_seconds - calc_break
         record["actual_working_hours"] = format_break_hours(actual_seconds)
 
-        # Shift timing
         shift_start = record.get("shift_start_time")
         shift_end = record.get("shift_end_time")
-
-        # Lunch break (your field is HOURS → 0.5 = 30 min)
         lunch_hours = record.get("custom_lunch_break") or 0
         lunch_seconds = lunch_hours * 3600
 
         if shift_start and shift_end:
             shift_seconds = (shift_end - shift_start).total_seconds()
-            
-            # ✅ FIX: subtract lunch
             ideal_seconds = shift_seconds - lunch_seconds
         else:
             ideal_seconds = 0
 
         record["shift_hours"] = format_break_hours(ideal_seconds)
-        # Variance
+        
+        # 3. Apply Variance Visualization
         variance_seconds = ideal_seconds - actual_seconds
-
         if variance_seconds < 0:
             record["variance_hours"] = f"<span style='color:green;font-weight:bold;'>+ {format_break_hours(abs(variance_seconds))}</span>"
         elif variance_seconds > 0:
@@ -186,34 +177,199 @@ def get_data(filters):
         else:
             record["variance_hours"] = format_break_hours(0)
 
-        # 2. Process Late Entry / Early Exit Math (Handling timedeltas correctly)
-        first_login = record.get("first_login")
-        last_logout = record.get("last_logout")
-        shift_start = record.get("shift_start_time")
-        shift_end = record.get("shift_end_time")
-
+        # 4. Late/Early Math
         is_late = record["late_entry"] == 1
         is_early = record["early_exit"] == 1
-
         record["late_entry"] = "Yes" if is_late else "No"
         record["early_exit"] = "Yes" if is_early else "No"
 
-        # Calculate late minutes
         if is_late and first_login and shift_start and first_login > shift_start:
-            late_secs = (first_login - shift_start).total_seconds()
-            record["late_minutes"] = format_break_hours(late_secs)
+            record["late_minutes"] = format_break_hours((first_login - shift_start).total_seconds())
         else:
             record["late_minutes"] = "0h 0m"
 
-        # Calculate early exit minutes
         if is_early and last_logout and shift_end and last_logout < shift_end:
-            early_secs = (shift_end - last_logout).total_seconds()
-            record["early_exit_minutes"] = format_break_hours(early_secs)
+            record["early_exit_minutes"] = format_break_hours((shift_end - last_logout).total_seconds())
         else:
             record["early_exit_minutes"] = "0h 0m"
-        # record["test"] = "Convert seconds to 'Xh Ym' format cleanly. from frappe.utils import time_diff_in_seconds. Fetch all relevant Checkin Logs in one go."
     
     return attendance_data
+    
+# def get_data(filters):
+#     conditions = " WHERE emp.status = 'Active' AND att.docstatus = 1"
+#     params = {}
+
+#     if filters.get("date_range") and len(filters.get("date_range")) == 2:
+#         conditions += " AND att.attendance_date BETWEEN %(start_date)s AND %(end_date)s"
+#         params.update({
+#             "start_date": filters["date_range"][0], 
+#             "end_date": filters["date_range"][1]
+#         })
+
+#     if filters.get("late_entry"):
+#         conditions += " AND att.late_entry = 1"
+
+#     if filters.get("early_exit"):
+#         conditions += " AND att.early_exit = 1"
+
+#     if filters.get("employee"):
+#         conditions += " AND att.employee = %(employee)s"
+#         params["employee"] = filters["employee"]
+    
+#     if filters.get("status"):
+#         conditions += " AND att.status = %(status)s"
+#         params["status"] = filters["status"]
+
+#     # Joined tabShift Type directly to prevent the N+1 Query issue
+#     attendance_query = f"""
+#         SELECT 
+#             emp.name AS employee,
+#             emp.employee_name,
+#             emp.department,
+#             emp.designation,
+#             att.attendance_date,
+#             att.status,
+#             TIME(att.in_time) AS first_login,
+#             TIME(att.out_time) AS last_logout,
+#             att.working_hours AS total_duration,
+#             att.name AS attendance_id,
+#             att.late_entry,
+#             att.early_exit,
+#             att.shift,
+#             sh.start_time AS shift_start_time,
+#             sh.end_time AS shift_end_time,
+#             sh.custom_lunch_break
+#         FROM `tabEmployee` emp
+#         JOIN `tabAttendance` att ON att.employee = emp.name
+#         LEFT JOIN `tabShift Type` sh ON sh.name = att.shift
+#         {conditions}
+#         ORDER BY att.attendance_date DESC
+#     """
+
+#     attendance_data = frappe.db.sql(attendance_query, params, as_dict=True)
+    
+#     if not attendance_data:
+#         return []
+
+#     attendance_ids = tuple(d["attendance_id"] for d in attendance_data)
+    
+#     # Fetch all relevant Checkin Logs in one go
+#     checkin_query = """
+#         SELECT ec.employee, ec.time, ec.log_type, ec.attendance
+#         FROM `tabEmployee Checkin` ec
+#         WHERE ec.attendance IN %(attendance_ids)s
+#         ORDER BY ec.employee, ec.time
+#     """
+#     checkin_logs = frappe.db.sql(checkin_query, {"attendance_ids": attendance_ids}, as_dict=True)
+
+#     # Map logs to attendance ID
+#     checkin_map = frappe._dict()
+#     for log in checkin_logs:
+#         checkin_map.setdefault(log.attendance,[]).append(log)
+
+#     # Process all calculations in a SINGLE loop
+#     for record in attendance_data:
+#         attendance_id = record["attendance_id"]
+        
+#         # 1. Calculate Break Hours
+#         break_seconds = 0
+#         if attendance_id in checkin_map:
+#             logs = checkin_map[attendance_id]
+#             last_out_time = None
+
+#             for log in logs:
+#                 if log.log_type == "OUT":
+#                     last_out_time = log.time
+#                 elif log.log_type == "IN" and last_out_time:
+#                     # direct datetime subtraction
+#                     break_seconds += (log.time - last_out_time).total_seconds()
+#                     last_out_time = None
+                    
+#         record["total_break_hours"] = format_break_hours(break_seconds)
+
+#         # ✅ Get login/logout
+#         first_login = record.get("first_login")
+#         last_logout = record.get("last_logout")
+
+#         # Convert to datetime safely
+#         actual_seconds = 0
+
+#         if first_login and last_logout:
+#             actual_seconds = (last_logout - first_login).total_seconds()
+
+#         # Subtract break
+#         break_hours_str = record.get("total_break_hours") or "0h 0m"
+
+#         # Convert "Xh Ym" → seconds
+#         import re
+#         match = re.match(r"(\d+)h\s*(\d+)m", break_hours_str)
+#         if match:
+#             bh = int(match.group(1))
+#             bm = int(match.group(2))
+#             break_seconds = bh * 3600 + bm * 60
+#         else:
+#             break_seconds = 0
+
+#         # Final actual working
+#         actual_seconds = actual_seconds - break_seconds
+
+#         record["actual_working_hours"] = format_break_hours(actual_seconds)
+
+#         # Shift timing
+#         shift_start = record.get("shift_start_time")
+#         shift_end = record.get("shift_end_time")
+
+#         # Lunch break (your field is HOURS → 0.5 = 30 min)
+#         lunch_hours = record.get("custom_lunch_break") or 0
+#         lunch_seconds = lunch_hours * 3600
+
+#         if shift_start and shift_end:
+#             shift_seconds = (shift_end - shift_start).total_seconds()
+            
+#             # ✅ FIX: subtract lunch
+#             ideal_seconds = shift_seconds - lunch_seconds
+#         else:
+#             ideal_seconds = 0
+
+#         record["shift_hours"] = format_break_hours(ideal_seconds)
+#         # Variance
+#         variance_seconds = ideal_seconds - actual_seconds
+
+#         if variance_seconds < 0:
+#             record["variance_hours"] = f"<span style='color:green;font-weight:bold;'>+ {format_break_hours(abs(variance_seconds))}</span>"
+#         elif variance_seconds > 0:
+#             record["variance_hours"] = f"<span style='color:red;font-weight:bold;'>- {format_break_hours(abs(variance_seconds))}</span>"
+#         else:
+#             record["variance_hours"] = format_break_hours(0)
+
+#         # 2. Process Late Entry / Early Exit Math (Handling timedeltas correctly)
+#         first_login = record.get("first_login")
+#         last_logout = record.get("last_logout")
+#         shift_start = record.get("shift_start_time")
+#         shift_end = record.get("shift_end_time")
+
+#         is_late = record["late_entry"] == 1
+#         is_early = record["early_exit"] == 1
+
+#         record["late_entry"] = "Yes" if is_late else "No"
+#         record["early_exit"] = "Yes" if is_early else "No"
+
+#         # Calculate late minutes
+#         if is_late and first_login and shift_start and first_login > shift_start:
+#             late_secs = (first_login - shift_start).total_seconds()
+#             record["late_minutes"] = format_break_hours(late_secs)
+#         else:
+#             record["late_minutes"] = "0h 0m"
+
+#         # Calculate early exit minutes
+#         if is_early and last_logout and shift_end and last_logout < shift_end:
+#             early_secs = (shift_end - last_logout).total_seconds()
+#             record["early_exit_minutes"] = format_break_hours(early_secs)
+#         else:
+#             record["early_exit_minutes"] = "0h 0m"
+#         # record["test"] = "Convert seconds to 'Xh Ym' format cleanly. from frappe.utils import time_diff_in_seconds. Fetch all relevant Checkin Logs in one go."
+    
+#     return attendance_data
 
 def format_break_hours(seconds):
     """ Convert seconds to 'Xh Ym' format cleanly """

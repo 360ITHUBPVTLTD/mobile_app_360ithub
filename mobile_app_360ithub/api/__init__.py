@@ -11,6 +11,7 @@ from hrms.hr.report.employee_leave_balance.employee_leave_balance import (
 )
 from frappe.utils.password import update_password
 from datetime import datetime, timedelta
+from mobile_app_360ithub.custom_shift_type import resolve_active_shift
 
 @frappe.whitelist()
 def get_current_user_details() -> Dict[str, Any]:
@@ -19,7 +20,7 @@ def get_current_user_details() -> Dict[str, Any]:
 	Returns:
 		Dict[str, Any]: User details dictionary
 	"""
-	try:
+	try: 
 		current_user = frappe.session.user
 		if not current_user:
 			frappe.throw(_("No active user session found"))
@@ -555,20 +556,19 @@ def _create_checkin_record(
 		frappe.throw(_("Failed to log check-in: {0}").format(str(e)))
 
 
-
 def _update_shift_last_sync(employee_name):
     # Fetch the employee record
-    employee = frappe.db.get_value("Employee", employee_name, "default_shift")
+    shift = resolve_active_shift(employee_name, None, True)
 
-    if employee:  # Check if the employee has a default shift
+	
+
+    if shift:  # Check if the employee has a default shift
         frappe.db.set_value(
             "Shift Type",
-            employee,
+            shift,
             "last_sync_of_checkin",
             now_datetime(),
         )
-
-
 
 def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 	"""Calculate the distance between two lat/long points using Haversine formula.

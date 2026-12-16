@@ -5,6 +5,24 @@ app_description = "Mobile App 360ithub"
 app_email = "pankaj@360ithub.com"
 app_license = "mit"
 
+# Mobile login patch (from Clarity, Dec 2026): IP restrictions are skipped for mobile-app logins
+try:
+    from mobile_app_360ithub.mobile_app_360ithub.patches.mobile_login import MobileLoginManager as _MobileLoginManager
+    from mobile_app_360ithub.mobile_app_360ithub.patches.mobile_login import (
+        mobile_validate_ip_address as _mobile_validate_ip_address,
+    )
+    import frappe.auth as _frappe_auth
+
+    # Only patch if not already patched
+    if getattr(_frappe_auth.LoginManager, "__name__", "") != "MobileLoginManager":
+        _frappe_auth.LoginManager = _MobileLoginManager
+
+    # Patch validate_ip_address globally to bypass for mobile requests
+    _frappe_auth.validate_ip_address = _mobile_validate_ip_address
+except Exception:
+    # Avoid import-time crashes for bench commands that import hooks without full app context
+    pass
+
 # Apps
 # ------------------
 
@@ -56,7 +74,9 @@ doctype_js = {
     
 
     }
-# doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
+doctype_list_js = {
+    "Employee Checkin" : "public/js/custom_employee_checkin_list.js"
+    }
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
 
@@ -145,6 +165,8 @@ doctype_js = {
 # 	"ToDo": "custom_app.overrides.CustomToDo"
 # }
 
+after_migrate = "mobile_app_360ithub.setup.after_migrate"
+
 override_doctype_class = {
 	"Attendance Request": "mobile_app_360ithub.custom_attendance_request.CustomAttendanceRequest",
     "Leave Application": "mobile_app_360ithub.custom_leave_application.CustomLeaveApplication",
@@ -158,6 +180,7 @@ override_doctype_class = {
 doc_events = {
     "Employee Checkin": {
         "before_insert": "mobile_app_360ithub.custom_employee_checkin.checkin_before_insert",
+        "after_insert": "mobile_app_360ithub.custom_employee_checkin.checkin_after_insert",
         
     },
     "Attendance": {
@@ -195,7 +218,8 @@ doc_events = {
      "Attendance Request": {
         # "on_submit": "mobile_app_360ithub.custom_hr.fix_checkin_skip_logic",
         # "before_validate": "mobile_app_360ithub.custom_hr.clear_attendance_request_conflict",
-        "validate": "mobile_app_360ithub.custom_attendance_request.validate",
+        # was "validate", silently overridden by the second "validate" key below; Clarity runs it before_save
+        "before_save": "mobile_app_360ithub.custom_attendance_request.validate",
         # "before_save": "mobile_app_360ithub.custom_attendance_request.validate", 
         "before_submit": "mobile_app_360ithub.custom_attendance_request.before_submit",
         "on_submit": "mobile_app_360ithub.custom_attendance_request.on_submit",
@@ -237,12 +261,17 @@ scheduler_events = {
         "15 9 * * *": [
             "mobile_app_360ithub.fcm_notification.send_daily_activity_summary"
         ],
-        "00 23 * * *":
-            [
-            "mobile_app_360ithub.custom_attendance.checkin_out_for_missed_logs"
-            ],
-        "30 23 * * *": [
+        # From Clarity (Dec 2026). Syncs the eSSL portal (when configured), then fills missing OUTs.
+        # Half past, so it never starts with the HRMS auto attendance job at the top of the hour
+        "30 01 * * *": [
+            "mobile_app_360ithub.custom_attendance.scheduled_sync_and_auto_checkout"
+        ],
+        "00 02 * * *": [
             "mobile_app_360ithub.custom_attendance.run_daily_auto_attendance"
+        ],
+        # Re-marks attendance HRMS marked before all of the shift's punches were synced
+        "45 * * * *": [
+            "mobile_app_360ithub.custom_employee_checkin.reconcile_recent_attendance"
         ]
     },
     "daily": [
@@ -306,7 +335,9 @@ custom_html_blocks_dashboard = [
     "Approved Leaves Employee 13mar",
     "Absent Table HR 13mar",
     "Pending / To-Approve On-Duty",
-    "Pending Employee OT"
+    "Pending Employee OT",
+    "Upcoming Holidays",
+    "Bank Account Details",
         
 
 ]

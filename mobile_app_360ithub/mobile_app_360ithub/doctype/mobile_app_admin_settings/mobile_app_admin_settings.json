@@ -11,7 +11,14 @@
   "professional_tax_applicable",
   "hr_admin_role",
   "admin_tab",
-  "360_hrms_implementation"
+  "360_hrms_implementation",
+  "biometric_tab",
+  "essl_soap_url",
+  "essl_username",
+  "essl_password",
+  "column_break_essl",
+  "essl_default_location",
+  "essl_sync_days_back"
  ],
  "fields": [
   {
@@ -52,13 +59,53 @@
    "fieldname": "360_hrms_implementation",
    "fieldtype": "Date",
    "label": "360 HRMS Implementation"
+  },
+  {
+   "fieldname": "biometric_tab",
+   "fieldtype": "Tab Break",
+   "label": "Biometric"
+  },
+  {
+   "description": "e.g. http://&lt;server&gt;:82/iclock/Webservice.asmx",
+   "fieldname": "essl_soap_url",
+   "fieldtype": "Data",
+   "label": "eSSL Webservice URL"
+  },
+  {
+   "fieldname": "essl_username",
+   "fieldtype": "Data",
+   "label": "eSSL Username"
+  },
+  {
+   "fieldname": "essl_password",
+   "fieldtype": "Password",
+   "label": "eSSL Password"
+  },
+  {
+   "fieldname": "column_break_essl",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "essl_default_location",
+   "fieldtype": "Link",
+   "label": "eSSL Default Location",
+   "options": "Location Type",
+   "description": "Default location for biometric sync. If not configured, location must be selected manually before syncing."
+  },
+  {
+   "default": "1",
+   "fieldname": "essl_sync_days_back",
+   "fieldtype": "Int",
+   "label": "Sync Days Back",
+   "non_negative": 1,
+   "description": "Nightly job re-syncs this many past days (1 = yesterday only). Duplicates are skipped."
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-06-16 18:27:43.103841",
+ "modified": "2026-12-14 18:14:11.667463",
  "modified_by": "Administrator",
  "module": "Mobile App 360Ithub",
  "name": "Mobile App Admin Settings",
