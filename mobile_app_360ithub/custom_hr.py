@@ -1,30 +1,143 @@
 import frappe
 from datetime import datetime, timedelta, date
-from frappe.utils import get_first_day, get_last_day, add_months, getdate, add_days, now_datetime
-
+from frappe.utils import get_first_day, get_last_day, add_months, getdate, add_days, now_datetime, date_diff
+from mobile_app_360ithub.custom_shift_type import get_multi_employee_shifts_for_period
+from frappe.utils import today  # Ensure this import is at the top of the file
 
 @frappe.whitelist()
 def get_approved_leave_applications():
-    all_emp = frappe.get_all("Employee",fields=["name","employee_name","user_id"])
-    emp_dict = {i.user_id: i.employee_name for i in all_emp}
+    # 1. Properly define current_date
+    current_date = today() 
+    
+    # 2. Map employees to their User IDs so the frontend can handle Reason Privacy
+    all_emp = frappe.get_all("Employee", fields=["name", "user_id"])
+    user_map = {emp.name: emp.user_id for emp in all_emp}
 
-    current_date = now_datetime().date()  # Get the current date in YYYY-MM-DD format
+    # 3. Fetch the Leave Applications
     leave_applications = frappe.get_all(
         'Leave Application',
         filters={
             'status': 'Approved',
             'docstatus': 1,
-            'to_date': ['>=', current_date]  # Filter to get only to_date greater than or equal to current date
+            'to_date': ['>=', current_date]  # Filter only upcoming/ongoing leaves
         },
-        fields=["name",'employee_name', "leave_approver", 'from_date', 'to_date', 'total_leave_days','name']
+        fields=[
+            "name", 
+            "employee", 
+            "employee_name", 
+            "leave_approver", 
+            "from_date", 
+            "to_date", 
+            "total_leave_days", 
+            "description" # This is the Reason field
+        ]
     )
+
+    # 4. Enrich data for the Frontend
     for app in leave_applications:
-        if app.leave_approver and app.leave_approver in emp_dict:
-            
-            app["leave_approver_name"]=emp_dict[app.leave_approver]
+        # Add the applicant's user_id for the frontend privacy check
+        app["applicant_user_id"] = user_map.get(app.employee)
+        
+        # Add the Manager's Full Name
+        if app.leave_approver:
+            app["leave_approver_name"] = frappe.db.get_value("User", app.leave_approver, "full_name") or app.leave_approver
     
     return leave_applications
 
+
+@frappe.whitelist()
+def get_holiday_list_dates(holiday_list_name):
+    """
+    Returns a list of holiday date strings for a specific holiday list.
+    Bypasses permission checks so Employees can see the 'Next Working Day'.
+    """
+    holidays = frappe.get_all(
+        "Holiday", 
+        filters={"parent": holiday_list_name}, 
+        fields=["holiday_date"],
+        order_by="holiday_date asc"
+    )
+    # Return as simple strings ['2026-01-01', '2026-01-04', ...]
+    return [str(h.holiday_date) for h in holidays]
+
+
+from frappe.utils import today, add_days, getdate
+
+
+@frappe.whitelist()
+def get_upcoming_holidays_filtered():
+    """
+    Returns holidays for the next 10 days:
+    - Excludes all Sundays.
+    - Includes only 1st and 3rd Saturdays.
+    - Includes all other non-weekend holidays (Festivals).
+    """
+    today_date = today()
+
+    holiday_lists = frappe.db.get_value("Holiday List", {"from_date": ["<=", today_date], "to_date": [">=", today_date]}, "name")
+    holiday_list_name = holiday_lists
+    # print("HHHHHHHHHHHHHHHHHHHHHHHoliday List Name:", holiday_list_name)  # Debugging line
+    start_date = today()
+    end_date = add_days(start_date, 10)
+    # print("Start Date:", start_date, "End Date:", end_date)  # Debugging line
+    
+    raw_holidays = frappe.get_all(
+        "Holiday",
+        filters={
+            "parent": holiday_list_name,
+            "holiday_date": ["between", [start_date, end_date]]
+        },
+        fields=["holiday_date", "description"],
+        order_by="holiday_date asc"
+    )
+
+    filtered_list = []
+
+    for h in raw_holidays:
+        dt = getdate(h.holiday_date)
+        day_of_month = dt.day
+        weekday = dt.weekday() # 0=Monday, 5=Saturday, 6=Sunday
+
+        # 1. Strictly Exclude Sunday
+        if weekday == 6:
+            continue
+
+        # 2. Logic for Saturdays
+        if weekday == 5:
+            # Calculate which Saturday of the month it is (1st, 2nd, 3rd, etc.)
+            week_num = (day_of_month - 1) // 7 + 1
+            if week_num in [1, 3]:
+                filtered_list.append(h)
+            continue # Skip 2nd, 4th, or 5th Saturdays
+
+        # 3. Include all other holidays (Labour Day, Festivals, etc.)
+        filtered_list.append(h)
+
+    return filtered_list
+
+
+@frappe.whitelist()
+def get_bank_transaction_summary():
+    # security check for administrator or system manager
+    if "System Manager" not in frappe.get_roles() and frappe.session.user != "Administrator":
+        frappe.throw("you are not authorized to view bank summaries.", frappe.PermissionError)
+
+    return frappe.db.sql("""
+        select 
+            bank_account as bankAccount,
+            sum(deposit) as totalDeposit,
+            count(case when deposit > 0 then 1 end) as depositCount,
+            sum(withdrawal) as totalWithdrawal,
+            count(case when withdrawal > 0 then 1 end) as withdrawalCount,
+            max(date) as lastImportedDate
+        from 
+            `tabBank Transaction`
+        where 
+            status = 'Unreconciled' 
+            and docstatus < 2
+        group by 
+            bank_account
+    """, as_dict=True)
 
 
 @frappe.whitelist()
@@ -37,650 +150,405 @@ def get_unapproved_leave_applications_hr():
         filters={
             'docstatus': 0,
             "status": ("not in", ["Cancelled"]),
-            # 'to_date': ['>=', current_date]  # Filter to get only to_date greater than or equal to current date
         },
-        fields=['employee_name',"leave_approver",'posting_date','from_date', 'to_date', 'total_leave_days','name']
+        # CHANGED: 'leave_reason' to 'description'
+        fields=['employee_name',"leave_approver",'posting_date','from_date', 'to_date', 'total_leave_days','name', 'description','leave_type']
     )
- 
     
-
     for app in leave_applications:
         if app.leave_approver and app.leave_approver in emp_dict:
-            
-            app["leave_approver_name"]=emp_dict[app.leave_approver]
+            app["leave_approver_name"] = emp_dict[app.leave_approver]
+            app["leave_type_name"] = app.leave_type
     return leave_applications
 
 
 
 
-# @frappe.whitelist()
-# def get_employees_with_absent():
-
-#     cur_month = frappe.utils.now_datetime().month
-
-#     # Fetch employees with birthdays in the current month
-#     employees = frappe.get_all("Employee", 
-#                                    filters={"status":"Active"}, 
-#                                    fields=["name","employee_name","company","designation","department"])
-#     if employees:
-#         employees_dict = {}
-#         for emp in employees:
-#             employees_dict[emp.name] = emp.employee_name
-        
-#         today = date.today()
-
-#         if today.month == 1:
-#             start_date = date(today.year - 1, 12, 1)
-#         else:
-#             start_date = date(today.year, today.month - 1, 1)
-
-#         # Calculate the end date of the current month
-#         if today.month == 12:
-#             end_date = date(today.year + 1, 1, 1) - timedelta(days=1)
-#         else:
-#             end_date = date(today.year, today.month + 1, 1) - timedelta(days=1)
-
-
-#         leave_applications = frappe.get_all("Leave Application",
-#                                              filters={
-#                                                       "from_date": ("between", [str(start_date), str(end_date)]),
-#                                                       },
-#                                              fields=["name", "from_date", "to_date", "employee","status"])
-        
-
-#         # Initialize the dictionary
-#         leave_dict = {}
-
-#         # Iterate over each leave application
-#         for leave in leave_applications:
-#             # from_date = datetime.strptime(str(leave["from_date"]), "%Y-%m-%d")
-#             # to_date = datetime.strptime(str(leave["to_date"]), "%Y-%m-%d")
-#             from_date = leave.from_date
-#             to_date = leave.to_date
-#             employee = leave["employee"]
-#             status = leave["status"]
-            
-#             # Generate key-value pairs for each day in the leave application range
-#             current_date = from_date
-#             while current_date <= to_date or current_date<=to_date:
-#                 leave_dict[(current_date, employee)] = status
-#                 current_date += timedelta(days=1)
-        
-#         absent_date = frappe.get_all("Attendance",
-#                                      filters={"docstatus": 1,
-#                                               "status": "Absent",
-#                                               "attendance_date": ("between", [str(start_date), str(end_date)]),
-#                                               },
-#                                      fields=["name", "attendance_date", "employee","working_hours"],
-#                                      order_by="attendance_date desc")
-#         absent_data = {}
-#         emp_count = {}
-#         for ab_date in absent_date:
-#             absent_date_checkin = frappe.get_all("Employee Checkin",
-#                                      filters={"attendance": ab_date.name},
-#                                      fields=["name", "time", "log_type","system_generated"],
-#                                      order_by="time asc")
-
-#             if str(ab_date.attendance_date) not in absent_data:
-#                 absent_data[str(ab_date.attendance_date)] = []
-
-#             if ab_date.employee not in employees_dict :
-#                 continue
-#             if employees_dict[ab_date.employee] not in emp_count:
-#                 emp_count[employees_dict[ab_date.employee]]=0
-#             emp_count[employees_dict[ab_date.employee]]+=1
-
-#             if (ab_date.attendance_date,ab_date.employee) in leave_dict:
-#                 absent_data[str(ab_date.attendance_date)].append([employees_dict[ab_date.employee], False, absent_date_checkin,ab_date.working_hours,"Applied for leave but not approved"])
-#             elif absent_date_checkin and (len(absent_date_checkin)%2 != 0 or absent_date_checkin[0].log_type == "OUT"):
-#                 absent_data[str(ab_date.attendance_date)].append([employees_dict[ab_date.employee], True, absent_date_checkin,ab_date.working_hours,"Mismatch in Checkins"])
-#             elif absent_date_checkin :
-#                 absent_data[str(ab_date.attendance_date)].append([employees_dict[ab_date.employee], True, absent_date_checkin,ab_date.working_hours,"Short working hours"])
-#             else:
-#                 absent_data[str(ab_date.attendance_date)].append([employees_dict[ab_date.employee], False, absent_date_checkin,ab_date.working_hours,"Need to apply for Leave"])
-
-#         return {"absent_data":absent_data,"emp_count":emp_count}
-#     return None
-
-
-
-
-# @frappe.whitelist()
-# def get_employees_with_absent(from_date=None, to_date=None, employee=None, sort_order="desc"):
-#     print("DDDDDDDDDDDDDDDDDDDdddddddddddddddddddddd",from_date, to_date)
-#     # 1. Standard Date Setup
-#     if not from_date or not to_date:
-#         to_date = today()
-#         from_date = str(add_days(to_date, -30))
-
-#     # 2. Build Filters
-#     filters = {
-#         "status": "Absent",
-#         "docstatus": 1,
-#         "attendance_date": ["between", [from_date, to_date]]
-#     }
-    
-#     # Apply Employee filter if selected
-#     if employee and employee != "" and employee != "undefined":
-#         filters["employee"] = employee
-
-#     # 3. Fetch Absences
-#     absents = frappe.get_all("Attendance",
-#         filters=filters,
-#         fields=["name", "attendance_date", "employee", "employee_name", "working_hours"],
-#         order_by=f"attendance_date {sort_order}"
-#     )
-
-#     result_list = []
-#     for ab in absents:
-#         # Fetch Logs
-#         # logs = frappe.get_all("Employee Checkin", filters={"attendance": ab.name}, fields=["time", "log_type"], order_by="time asc")
-#         start_date = f"{ab.attendance_date} 00:00:00"
-#         end_date = f"{ab.attendance_date} 23:59:59"
-
-#         # Fetch Logs based on Employee and Time range
-#         logs = frappe.get_all("Employee Checkin", 
-#             filters={
-#                 "employee": ab.employee,
-#                 "time": ["between", [start_date, end_date]]
-#             }, 
-#             fields=["time", "log_type", "name","system_generated"], 
-#             order_by="time asc"
-#         )
-
-#         # Get Shift
-#         shift = frappe.db.get_value("Employee", ab.employee, "default_shift")
-
-#         # Check for Open Documents (Drafts)
-#         open_leave = frappe.db.get_value("Leave Application", 
-#             {"employee": ab.employee, "docstatus": 0, "from_date": ["<=", ab.attendance_date], "to_date": [">=", ab.attendance_date]}, "name")
-        
-#         open_arq = frappe.db.get_value("Attendance Request", 
-#             {"employee": ab.employee, "docstatus": 0, "from_date": ab.attendance_date}, "name")
-
-#         # Remarks Logic
-#         remark = "No Leave application found"
-#         if not logs:
-#             remark = "No Checkins found"
-#         elif len(logs) % 2 != 0 or logs[0].log_type == "OUT":
-#             remark = "Checkin Mismatch"
-#         elif ab.working_hours and ab.working_hours < 4: 
-#             remark = "Short working hours"
-
-#         result_list.append({
-#             "date": ab.attendance_date,
-#             "employee": ab.employee,
-#             "employee_name": ab.employee_name,
-#             "shift": shift or "",
-#             "logs": logs,
-#             "hours": ab.working_hours or 0,
-#             "remark": remark,
-#             "open_leave": open_leave,
-#             "open_arq": open_arq
-#         })
-
-#     return {
-#         "data": result_list,
-#         "count": len(result_list),
-#         "from_date": from_date,
-#         "to_date": to_date
-#     }
-
-# from datetime import timedelta
-# @frappe.whitelist()
-# def get_employees_with_absent(from_date=None, to_date=None, employee=None, sort_order="desc"):
-#     if not from_date or not to_date:
-#         to_date = frappe.utils.today()
-#         from_date = str(frappe.utils.add_days(to_date, -30))
-
-#     filters = {
-#         "status": ["in", ["Absent", "Half Day"]],
-#         "docstatus": 1,
-#         "attendance_date": ["between", [from_date, to_date]]
-#     }
-    
-#     if employee and employee != "" and employee != "undefined":
-#         filters["employee"] = employee
-
-#     absents = frappe.get_all("Attendance",
-#         filters=filters,
-#         fields=["name", "attendance_date", "employee", "employee_name", "working_hours", "status"],
-#         order_by=f"attendance_date {sort_order}"
-#     )
-
-#     result_list = []
-#     for ab in absents:
-#         start_dt = f"{ab.attendance_date} 00:00:00"
-#         end_dt = f"{ab.attendance_date} 23:59:59"
-
-#         # FETCH LOGS: We specifically include 'system_generated' from your JSON
-#         logs = frappe.get_all("Employee Checkin", 
-#             filters={
-#                 "employee": ab.employee,
-#                 "time": ["between", [start_dt, end_dt]]
-#             }, 
-#             fields=["time", "log_type", "system_generated"], 
-#             order_by="time asc"
-#         )
-
-#         # If mismatch logs (odd count), simulate system generated OUT
-#         if logs and len(logs) % 2 != 0:
-#             last_log = logs[-1]
-
-#             if last_log["log_type"] == "IN":
-#                 sys_out_time = last_log["time"] + timedelta(minutes=1)
-
-#                 logs.append({
-#                     "time": sys_out_time,
-#                     "log_type": "OUT",
-#                     "system_generated": 1
-#                 })
-
-#         # Manual Hours Calculation
-#         # Manual Hours Calculation
-#         total_seconds = 0
-#         last_in = None
-
-#         for log in logs:
-#             if log["log_type"] == "IN" and not last_in:
-#                 last_in = log["time"]
-
-#             elif log["log_type"] == "OUT" and last_in:
-#                 total_seconds += (log["time"] - last_in).total_seconds()
-#                 last_in = None
-        
-#         calc_hours = round(total_seconds / 3600, 2)
-#         display_hours = ab.working_hours if ab.working_hours > 0 else calc_hours
-
-#         shift = frappe.db.get_value("Employee", ab.employee, "default_shift")
-#         open_leave = frappe.db.get_value("Leave Application", {"employee": ab.employee, "docstatus": ["in",[0,1]], "from_date": ["<=", ab.attendance_date], "to_date": [">=", ab.attendance_date]}, "name")
-#         open_arq = frappe.db.get_value("Attendance Request", {"employee": ab.employee, "docstatus":  ["in",[0,1]], "from_date": ab.attendance_date}, "name")
-
-#         # Refined Remarks
-#         remark = f"Resolve required ({ab.status})"
-
-#         if not logs:
-#             remark = "No Checkins found"
-
-#         if ab.status == "Half Day" and display_hours > 0:
-#             remark = "Half day present – Apply Leave for remaining"
-
-#         elif ab.status == "Half Day" and display_hours == 0:
-#             remark = "Half day absent – resolve attendance"
-
-#         elif logs and logs[-1].get("system_generated"):
-#             remark = "System generated checkout"
-
-#         elif display_hours < 4:
-#             remark = "Short working hours"
-
-#         result_list.append({
-#             "date": ab.attendance_date,
-#             "employee": ab.employee,
-#             "employee_name": ab.employee_name,
-#             "shift": shift or "",
-#             "logs": logs,
-#             "hours": display_hours,
-#             "remark": remark,
-#             "open_leave": open_leave,
-#             "open_arq": open_arq
-#         })
-
-#     return {"data": result_list, "count": len(result_list), "from_date": from_date, "to_date": to_date}
-
-
-
-from mobile_app_360ithub.custom_employee import get_employees_with_absent
+# from mobile_app_360ithub.custom_employee import get_employees_with_absent
 
 
 @frappe.whitelist()
 def get_hr_absent_dashboard_data(from_date=None, to_date=None, employee=None, sort_order="desc"):
-    """
-    This is the single source of truth for both Employee and HR dashboards.
-    - If 'employee' is passed, it runs for that employee (for HR filter).
-    - If 'employee' is NOT passed, it runs for the logged-in user's employee record.
-    - An HR Manager (or user with read access to all Attendance) can pass an empty 'employee'
-      to fetch data for ALL employees.
-    """
     if not from_date or not to_date or from_date == "undefined":
         to_date = today()
         from_date = str(add_days(to_date, -30))
 
-    end_date = min(getdate(to_date), getdate(today()))
+    yesterday = add_days(today(), -1)
+    # We shouldn't ask employees to regularize future dates
+    end_date = min(getdate(to_date), getdate(yesterday))
     start_date = getdate(from_date)
     
+    # Resolve Target Employee List
     employee_list = []
     if employee and employee not in ["", "undefined", "null"]:
-        is_active = frappe.db.get_value("Employee", employee, "status") == "Active"
-        if not is_active:
+        # kept from Beverich: an inactive employee has no absent days to show
+        if frappe.db.get_value("Employee", employee, "status") != "Active":
             return {"data": [], "count": 0, "from_date": from_date, "to_date": to_date}
-        # Case 1: HR has filtered for a specific employee
         employee_list.append(employee)
     else:
-        # Case 2: No specific employee filtered. Who is calling?
-        if frappe.has_permission("Attendance", "read"): # Check if user can see others' attendance
-            # User is likely HR/Manager. Fetch all active employees.
+        user_roles = set(frappe.get_roles())
+        clarity_settings = frappe.get_cached_doc("Mobile App Admin Settings")
+        master_roles = set([row.role for row in clarity_settings.get("hr_admin_role", [])])
+        additional_roles = {"System Manager", "HR User","HR Manager"}
+        master_roles.update(additional_roles)
+        if user_roles.intersection(master_roles):
             employee_list = frappe.get_all("Employee", filters={"status": "Active"}, pluck="name")
         else:
-            # User is a regular employee. Fetch only their own record.
             my_employee_id = frappe.db.get_value("Employee", {"user_id": frappe.session.user}, "name")
             if my_employee_id:
                 employee_list.append(my_employee_id)
 
     if not employee_list:
-        return {"data": [], "count": 0, "from_date": from_date, "to_date": to_date}
+        return {"data": [], "count": 0}
 
+    # -------------------------------------------------------------
+    # 1. BULK DATABASE PRE-FETCHING (Exactly 7 clean queries total)
+    # -------------------------------------------------------------
+    
+    # Q1: Employee Tenure & Profile Data
+    employees_details = frappe.get_all("Employee",
+        filters={"name": ["in", employee_list]},
+        fields=["name", "employee_name", "date_of_joining", "relieving_date", "holiday_list", "company"]
+    )
+    emp_detail_map = {e.name: e for e in employees_details}
+
+    # Q2: Resolve Multi-Employee Shifts and Metadata
+    shifts_by_emp_and_date, shift_metadata = get_multi_employee_shifts_for_period(employee_list, start_date, end_date)
+    # Q3: Pre-Fetch Holiday Map
+    holiday_lists = list(set([e.holiday_list for e in employees_details if e.holiday_list]))
+    holiday_map = {}
+    if holiday_lists:
+        holidays = frappe.get_all("Holiday",
+            filters={"parent": ["in", holiday_lists], "holiday_date": ["between", [start_date, end_date]]},
+            fields=["parent", "holiday_date"]
+        )
+        for h in holidays:
+            hl = h.parent
+            if hl not in holiday_map:
+                holiday_map[hl] = {}
+            holiday_map[hl][str(h.holiday_date)] = h.half_day
+    
+    # Q4: Pre-Fetch Attendance Records
+    attendances = frappe.get_all("Attendance",
+        filters={"employee": ["in", employee_list], "attendance_date": ["between", [start_date, end_date]], "docstatus": ["<", 2]},
+        fields=["name", "employee", "attendance_date", "status", "docstatus", "working_hours"]
+    )
+    attendance_map = {emp: {} for emp in employee_list}
+    for att in attendances:
+        attendance_map[att.employee][str(att.attendance_date)] = att
+
+    # Q5: Pre-Fetch Employee Check-ins
+    start_dt, end_dt = f"{start_date} 00:00:00", f"{end_date} 23:59:59"
+    checkins = frappe.get_all("Employee Checkin",
+        filters={"employee": ["in", employee_list], "time": ["between", [start_dt, end_dt]], "skip_auto_attendance": 0, "system_generated": 0},
+        fields=["employee", "time", "log_type"],
+        order_by="time asc"
+    )
+    checkin_map = {emp: {} for emp in employee_list}
+    for chk in checkins:
+        emp = chk.employee
+        date_str = str(chk.time.date())
+        if date_str not in checkin_map[emp]:
+            checkin_map[emp][date_str] = []
+        checkin_map[emp][date_str].append(chk)
+
+    # Q6: Pre-Fetch Leave Applications
+    leaves = frappe.get_all("Leave Application",
+        filters={"employee": ["in", employee_list], "docstatus": ["<", 2], "from_date": ["<=", end_date], "to_date": [">=", start_date]},
+        fields=["name", "employee", "from_date", "to_date", "status", "half_day"]
+    )
+    leave_map = {emp: {} for emp in employee_list}
+    for lv in leaves:
+        emp = lv.employee
+        lv_start = max(getdate(lv.from_date), start_date)
+        lv_end = min(getdate(lv.to_date), end_date)
+        curr = lv_start
+        while curr <= lv_end:
+            date_str = str(curr)
+            if date_str not in leave_map[emp]:
+                leave_map[emp][date_str] = []
+            leave_map[emp][date_str].append(lv)
+            curr = add_days(curr, 1)
+
+    # Q7: Pre-Fetch Attendance Requests
+    arqs = frappe.get_all("Attendance Request",
+        filters={"employee": ["in", employee_list], "docstatus": ["<", 2], "from_date": ["between", [start_date, end_date]]},
+        fields=["name", "employee", "from_date", "docstatus", "half_day", "custom_status"]
+    )
+    arq_map = {emp: {} for emp in employee_list}
+    for arq in arqs:
+        arq_map[arq.employee][str(getdate(arq.from_date))] = arq
+
+    # Global Settings Fetch
+    hrms_implementation_date = getdate("2020-01-01")
+    try:
+        implementation_date = frappe.db.get_single_value("Mobile App Admin Settings", "360_hrms_implementation")
+        if implementation_date:
+            hrms_implementation_date = getdate(implementation_date)
+    except Exception as e:
+        frappe.log_error(message=f"Unable to get HRMS Implementation Date: \n{e}", title="Mobile App Admin Settings")
+
+    # -------------------------------------------------------------
+    # 2. IN-MEMORY COMPILE STAGE (Ultra Fast O(E * D) Lookups)
+    # -------------------------------------------------------------
     result_list = []
     
-    # Iterate through the list of employees to process
     for emp in employee_list:
+        emp_meta = emp_detail_map.get(emp)
         
-        resp_data = get_employees_with_absent(
-                                            from_date=from_date, 
-                                            to_date=to_date, 
-                                            employee=emp, 
-                                            sort_order=sort_order
-                                        )
-        emp_result_list = resp_data["data"]
-        result_list.extend(emp_result_list)
+        if not emp_meta:
+            
+            continue
+            
+        emp_name = emp_meta.employee_name
+        emp_holiday_list = emp_meta.holiday_list
         
+        # Calculate Employee Specific Start/End Boundaries
+        emp_start = start_date
+        emp_end = end_date
+        
+        doj = emp_meta.get("date_of_joining")
+        relieving = emp_meta.get("relieving_date")
+        
+        if doj and getdate(doj) > emp_start:
+            emp_start = getdate(doj)
+        if relieving and getdate(relieving) < emp_end:
+            emp_end = getdate(relieving)
+        if hrms_implementation_date and emp_start < hrms_implementation_date:
+            emp_start = hrms_implementation_date
+            
+        if emp_start > emp_end:
+            
+            continue
+            
+        total_days = date_diff(emp_end, emp_start) + 1
+        
+        for i in range(total_days):
+            
+            current_date = add_days(emp_start, i)
+            date_str = str(current_date)
+            
+            # Holiday Check
+            is_holiday = False
+            is_half_holiday = False
+            if emp_holiday_list and emp_holiday_list in holiday_map:
+                if date_str in holiday_map[emp_holiday_list]:
+                    is_half_holiday = bool(holiday_map[emp_holiday_list][date_str])
+                    is_holiday = not is_half_holiday
+            
+            # Fetch Attendance
+            att = attendance_map[emp].get(date_str)
+            if att and att.status in ["Present", "On Leave", "Work From Home"] and att.docstatus == 1:
+                
+                continue
+                
+            if not att and is_holiday:
+                
+                continue
 
+            current_status = att.status if att else "Missing Record"
+
+            # Resolve Shift & Thresholds
+            
+            shift = shifts_by_emp_and_date[emp].get(date_str)
+            meta = shift_metadata.get(shift) if shift else None
+            
+            calc_rule = "Every Valid Check-in and Check-out"
+            HALF_DAY_THRESHOLD = 4.0
+            
+            if meta:
+                calc_rule = meta.get("working_hours_calculation_based_on") or calc_rule
+                HALF_DAY_THRESHOLD = meta.get("working_hours_threshold_for_absent") or HALF_DAY_THRESHOLD
+
+            # Checkins logic
+            temp_logs = checkin_map[emp].get(date_str, [])
+            # if temp_logs and len(temp_logs) % 2 != 0:
+            #     if temp_logs[-1]["log_type"] == "IN":
+            #         temp_logs.append({"time": temp_logs[-1]["time"] + timedelta(minutes=1), "log_type": "OUT"})
+
+            total_seconds = 0
+            display_hours = 0
+            if temp_logs:
+                if calc_rule == "First Check-in and Last Check-out":
+                    first_in = next((l["time"] for l in temp_logs if l["log_type"] == "IN"), None)
+                    last_out = next((l["time"] for l in reversed(temp_logs) if l["log_type"] == "OUT"), None)
+                    if first_in and last_out and last_out > first_in:
+                        total_seconds = (last_out - first_in).total_seconds()
+                else:
+                    last_in = None
+                    for log in temp_logs:
+                        if log["log_type"] == "IN" and not last_in: 
+                            last_in = log["time"]
+                        elif log["log_type"] == "OUT" and last_in:
+                            total_seconds += (log["time"] - last_in).total_seconds()
+                            last_in = None
+
+            if att and att.get("working_hours"):
+                display_hours = frappe.utils.flt(att.working_hours)
+            else:
+                display_hours = round(total_seconds / 3600, 2)
+
+            # Documents
+            all_leaves = leave_map[emp].get(date_str, [])
+            arq_info = arq_map[emp].get(date_str)
+
+            has_leave = len(all_leaves) > 0
+            has_arq = bool(arq_info)
+
+            leave_is_approved = has_leave and all(l.status == "Approved" for l in all_leaves)
+            leave_is_draft = has_leave and any(l.status in ["Draft", "Open"] for l in all_leaves)
+            is_full_day_leave = has_leave and (any(not l.half_day for l in all_leaves) or len(all_leaves) >= 2)
+            
+            arq_is_rejected = has_arq and arq_info.get("custom_status") == "Rejected"
+            arq_is_submitted = has_arq and arq_info.get("docstatus") == 1 and not arq_is_rejected
+
+            is_full_day_doc = is_full_day_leave or (has_arq and not arq_info.get("half_day") and not arq_is_rejected)
+
+            # Math Resolvers
+            day_value = 0.0
+            if is_half_holiday:
+                # print("HHHHHHHHHHHHHHHHHHDDDDDDDDDDDDDDD")
+                day_value += 0.5
+            if has_leave and leave_is_approved:
+                # print("LLLLLLLLLLLLllllleave")
+                day_value += 1.0 if is_full_day_leave else 0.5
+            if has_arq and arq_is_submitted:
+                # print("AAAAAAAAAAAAAAAAAAAaaaaaRRRRQQQQ")
+                day_value += 1.0 if not arq_info.get("half_day") else 0.5
+            if display_hours >= HALF_DAY_THRESHOLD:
+                # print("DDDDDDDDDDDDDDDDDDDddddddddddisplay hours >= HALF_DAY_THRESHOLD")
+                day_value += 0.5
+
+            is_any_draft = leave_is_draft or (has_arq and arq_info.docstatus == 0)
+            requires_action = is_any_draft or arq_is_rejected or day_value < 1.0
+
+            # print("YYTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",requires_action , day_value)
+            if requires_action:
+                l_status = ""
+                if has_leave:
+                    l_status = "Leave Approved" if leave_is_approved else ("Leave in Draft" if leave_is_draft else "Leave Awaiting Approval")
+                
+                a_status = ""
+                if has_arq:
+                    if arq_is_rejected:
+                        a_status = "On-Duty Req Rejected"
+                    elif arq_is_submitted:
+                        a_status = "On-Duty Req Approved"
+                    elif arq_info.docstatus == 0:
+                        a_status = "On-Duty Req in Draft"
+                    else:
+                        a_status = "On-Duty Req Awaiting Approval"
+
+                combined = " & ".join(filter(None, [l_status, a_status]))
+                
+                if not combined:
+                    if not att:
+                        if display_hours:
+                            remark = f"Missing Attendance Record ({display_hours}h): Regularization Required"
+                        else:
+                            remark = "Absent (No Checkins): Regularization Required"
+                    elif att.status == "Absent":
+                        if display_hours == 0:
+                            remark = "Absent (No Checkins): Regularization Required"
+                        else:
+                            remark = f"Absent (Short Attendance: {display_hours}h): Regularization Required"
+                    elif att.status == "Half Day":
+                        remark = f"Half Day Marked ({display_hours}h): Apply Leave for remaining Half Day \nor Apply Full day On-Duty Req"
+                else:
+                    suffix = ""
+                    if arq_is_rejected:
+                        suffix = " (Action needed)"
+                    elif day_value < 1.0 and not is_any_draft:
+                        suffix = " (Remaining half pending)"
+                    
+                    remark = f"{combined}{suffix}"
+
+                leave_names_str = ", ".join([l.name for l in all_leaves]) if has_leave else None
+                leave_status_str = ", ".join([l.status for l in all_leaves]) if has_leave else None
+                final_arq_status = "Rejected" if arq_is_rejected else ("Submitted" if arq_is_submitted else ("Draft" if has_arq else None))
+                # print("AAAAAAAAAaaaaaaaaaaaaaaaa", final_arq_status)
+                result_list.append({
+                    "date": date_str,
+                    "employee": emp,
+                    "employee_name": emp_name,
+                    "shift": shift,
+                    "logs": temp_logs,
+                    "hours": display_hours,
+                    "remark": remark,
+                    "current_status": current_status, 
+                    "leave_name": leave_names_str,
+                    "leave_status": leave_status_str,
+                    "arq_name": arq_info.get("name") if has_arq else None,
+                    "arq_status": final_arq_status,
+                    "is_full_day_doc": is_full_day_doc
+                })
+
+    # Sort the global aggregated dataset
     if sort_order == "desc":
         result_list.sort(key=lambda x: x['date'], reverse=True)
     else:
         result_list.sort(key=lambda x: x['date'])
 
+    
+
     return {"data": result_list, "count": len(result_list), "from_date": from_date, "to_date": to_date}
-
-# on 20 march at 6:18pm------------------------------------
-
-# from datetime import timedelta
-# from frappe.utils import getdate
-# @frappe.whitelist()
-# @frappe.whitelist()
-# def get_employees_with_absent(from_date=None, to_date=None, employee=None, sort_order="desc"):
-#     # 1. Handle Date Defaults
-#     if not from_date or not to_date or from_date == "undefined":
-#         to_date = frappe.utils.today()
-#         from_date = str(frappe.utils.add_days(to_date, -30))
-
-#     # Include docstatus 2 (Cancelled) so rows don't vanish during Draft stage
-#     filters = {
-#         "status": ["in", ["Absent", "Half Day"]],
-#         "docstatus": ["!=", 2],
-#         "attendance_date": ["between", [from_date, to_date]]
-#     }
     
-#     if employee and employee not in ["", "undefined", "null"]:
-#         filters["employee"] = employee
+# @frappe.whitelist()
+# def get_hr_absent_dashboard_data(from_date=None, to_date=None, employee=None, sort_order="desc"):
+#     """
+#     This is the single source of truth for both Employee and HR dashboards.
+#     - If 'employee' is passed, it runs for that employee (for HR filter).
+#     - If 'employee' is NOT passed, it runs for the logged-in user's employee record.
+#     - An HR Manager (or user with read access to all Attendance) can pass an empty 'employee'
+#       to fetch data for ALL employees.
+#     """
+#     if not from_date or not to_date or from_date == "undefined":
+#         to_date = today()
+#         from_date = str(add_days(to_date, -30))
 
-#     absents = frappe.get_all("Attendance", filters=filters,
-#         fields=["name", "attendance_date", "employee", "employee_name", "working_hours", "status", "shift", "docstatus"],
-#         order_by=f"attendance_date {sort_order}, docstatus asc")
+#     end_date = min(getdate(to_date), getdate(today()))
+#     start_date = getdate(from_date)
+    
+#     employee_list = []
+#     if employee and employee not in ["", "undefined", "null"]:
+#         # Case 1: HR has filtered for a specific employee
+#         employee_list.append(employee)
+#     else:
+#         # Case 2: No specific employee filtered. Who is calling?
+#         if frappe.has_permission("Attendance", "read"): # Check if user can see others' attendance
+#             # User is likely HR/Manager. Fetch all active employees.
+#             employee_list = frappe.get_all("Employee", filters={"status": "Active"}, pluck="name")
+#         else:
+#             # User is a regular employee. Fetch only their own record.
+#             my_employee_id = frappe.db.get_value("Employee", {"user_id": frappe.session.user}, "name")
+#             if my_employee_id:
+#                 employee_list.append(my_employee_id)
+
+#     if not employee_list:
+#         return {"data": [], "count": 0}
 
 #     result_list = []
-#     processed_days = set()
-#     HALF_DAY_THRESHOLD = 4.0 
+    
+#     # Iterate through the list of employees to process
+#     for emp in employee_list:
+        
+#         resp_data = get_employees_with_absent(
+#                                             from_date=from_date, 
+#                                             to_date=to_date, 
+#                                             employee=emp, 
+#                                             sort_order=sort_order
+#                                         )
+#         emp_result_list = resp_data["data"]
+#         result_list.extend(emp_result_list)
+        
 
-#     for ab in absents:
-#         # --- EXPERT ADDITION: HIDE IF PRESENT ---
-#         # If any record for this day is already 'Present', skip this day entirely
-#         if frappe.db.exists("Attendance", {
-#             "employee": ab.employee, 
-#             "attendance_date": ab.attendance_date, 
-#             "status": "Present", 
-#             "docstatus": 1
-#         }):
-#             continue
-
-#         # DE-DUPLICATION (Fixed: Only one check needed)
-#         day_key = f"{ab.employee}_{ab.attendance_date}"
-#         if day_key in processed_days: continue
-#         processed_days.add(day_key)
-
-#         start_dt = f"{ab.attendance_date} 00:00:00"
-#         end_dt = f"{ab.attendance_date} 23:59:59"
-
-#         logs = frappe.get_all("Employee Checkin", 
-#             filters={"employee": ab.employee, "time": ["between", [start_dt, end_dt]]}, 
-#             fields=["time", "log_type", "system_generated"], order_by="time asc")
-
-#         # Calculate Display Hours
-#         temp_logs = list(logs)
-#         if temp_logs and len(temp_logs) % 2 != 0:
-#             if temp_logs[-1]["log_type"] == "IN":
-#                 temp_logs.append({"time": temp_logs[-1]["time"] + timedelta(minutes=1), "log_type": "OUT"})
-
-#         total_seconds = 0
-#         last_in = None
-#         for log in temp_logs:
-#             if log["log_type"] == "IN" and not last_in: last_in = log["time"]
-#             elif log["log_type"] == "OUT" and last_in:
-#                 total_seconds += (log["time"] - last_in).total_seconds()
-#                 last_in = None
-#         display_hours = round(total_seconds / 3600, 2)
-
-#         # FETCH DOCUMENTS
-#         leave_info = frappe.db.get_value("Leave Application", 
-#             {"employee": ab.employee, "docstatus": ["<", 2], "from_date": ["<=", ab.attendance_date], "to_date": [">=", ab.attendance_date]}, 
-#             ["name", "status", "half_day"], as_dict=True)
-            
-#         arq_info = frappe.db.get_value("Attendance Request", 
-#             {"employee": ab.employee, "docstatus": ["<", 2], "from_date": ab.attendance_date}, 
-#             ["name", "docstatus", "half_day"], as_dict=True)
-
-#         has_leave = bool(leave_info)
-#         leave_is_approved = bool(has_leave and leave_info.get("status") == "Approved")
-#         has_arq = bool(arq_info)
-#         arq_is_submitted = bool(has_arq and arq_info.get("docstatus") == 1)
-
-#         is_full_day_doc = (has_leave and not leave_info.get("half_day")) or (has_arq and not arq_info.get("half_day"))
-
-#         # --- DRAFT-AWARE RESOLUTION LOGIC ---
-#         requires_action = True
-#         is_any_draft = (has_leave and leave_info.status in ["Draft", "Open"]) or (has_arq and arq_info.docstatus == 0)
-
-#         if is_any_draft:
-#             requires_action = True
-#         elif (leave_is_approved and not leave_info.get("half_day")) or (arq_is_submitted and not arq_info.get("half_day")):
-#             requires_action = False 
-#         elif display_hours >= HALF_DAY_THRESHOLD and (leave_is_approved or arq_is_submitted):
-#             requires_action = False
-#         elif leave_is_approved and arq_is_submitted:
-#             requires_action = False
-
-#         if requires_action:
-#             l_status = ""
-#             if has_leave:
-#                 l_status = "Leave Approved" if leave_is_approved else ("Leave in Draft" if leave_info.status=="Draft" else "Leave Awaiting Approval")
-            
-#             a_status = ""
-#             if has_arq:
-#                 a_status = "On-Duty Req Approved" if arq_is_submitted else ("On-Duty Req in Draft" if arq_info.docstatus==0 else "On-Duty Req Awaiting Approval")
-
-#             # --- UPDATED REMARK LOGIC (FIXED SUFFIX) ---
-#             combined = " & ".join(filter(None, [l_status, a_status]))
-            
-#             if not combined:
-#                 # No documents applied yet
-#                 if display_hours == 0:
-#                     remark = "No Checkins: Regularization Required"
-#                 elif display_hours < HALF_DAY_THRESHOLD:
-#                     remark = f"Short Attendance ({display_hours}h): Regularization Required"
-#                 else:
-#                     remark = f"Half Day Threshold Met ({display_hours}h): Apply for remaining half"
-#             else:
-#                 # Documents exist
-#                 suffix = ""
-#                 # THE FIX: Only show 'Remaining' if hours are SHORT 
-#                 # AND they have NOT YET applied for BOTH types of documents.
-#                 # We check 'has_leave' and 'has_arq' (Existence) instead of approval status.
-#                 if display_hours < HALF_DAY_THRESHOLD and not is_full_day_doc:
-#                     if not (has_leave and has_arq):
-#                         suffix = " (Remaining half pending)"
-                
-#                 remark = f"{combined}{suffix}"
-#             result_list.append({
-#                 "date": ab.attendance_date,
-#                 "employee": ab.employee,
-#                 "employee_name": ab.employee_name,
-#                 "shift": ab.shift or "",
-#                 "logs": logs,
-#                 "hours": display_hours,
-#                 "remark": remark,
-#                 "leave_name": leave_info.get("name") if has_leave else None,
-#                 "leave_status": leave_info.get("status") if has_leave else None,
-#                 "arq_name": arq_info.get("name") if has_arq else None,
-#                 "arq_status": "Submitted" if arq_is_submitted else ("Draft" if has_arq else None),
-#                 "is_full_day_doc": is_full_day_doc
-#             })
+#     if sort_order == "desc":
+#         result_list.sort(key=lambda x: x['date'], reverse=True)
+#     else:
+#         result_list.sort(key=lambda x: x['date'])
 
 #     return {"data": result_list, "count": len(result_list), "from_date": from_date, "to_date": to_date}
 
-
-
-
-# @frappe.whitelist()
-# def get_employees_with_absent(from_date=None, to_date=None, employee=None, sort_order="desc"):
-#     if not from_date or not to_date or from_date == "undefined":
-#         to_date = frappe.utils.today()
-#         from_date = str(frappe.utils.add_days(to_date, -30))
-
-#     filters = {
-#         "status": ["in", ["Absent", "Half Day"]],
-#         "docstatus": 1,
-#         "attendance_date": ["between", [from_date, to_date]]
-#     }
-    
-#     if employee and employee not in ["", "undefined", "null"]:
-#         filters["employee"] = employee
-
-#     absents = frappe.get_all("Attendance", filters=filters,
-#         fields=["name", "attendance_date", "employee", "employee_name", "working_hours", "status", "shift"],
-#         order_by=f"attendance_date {sort_order}")
-
-#     result_list = []
-#     processed_days = set()
-#     HALF_DAY_THRESHOLD = 4.0 
-
-#     for ab in absents:
-#         day_key = f"{ab.employee}_{ab.attendance_date}"
-#         if day_key in processed_days: continue
-#         processed_days.add(day_key)
-
-#         start_dt = f"{ab.attendance_date} 00:00:00"
-#         end_dt = f"{ab.attendance_date} 23:59:59"
-
-#         logs = frappe.get_all("Employee Checkin", 
-#             filters={"employee": ab.employee, "time": ["between", [start_dt, end_dt]]}, 
-#             fields=["time", "log_type", "system_generated"], order_by="time asc")
-
-#         # Calculate Display Hours
-#         temp_logs = list(logs)
-#         if temp_logs and len(temp_logs) % 2 != 0:
-#             if temp_logs[-1]["log_type"] == "IN":
-#                 temp_logs.append({"time": temp_logs[-1]["time"] + timedelta(minutes=1), "log_type": "OUT"})
-
-#         total_seconds = 0
-#         last_in = None
-#         for log in temp_logs:
-#             if log["log_type"] == "IN" and not last_in: last_in = log["time"]
-#             elif log["log_type"] == "OUT" and last_in:
-#                 total_seconds += (log["time"] - last_in).total_seconds()
-#                 last_in = None
-        
-#         display_hours = round(total_seconds / 3600, 2)
-
-#         # FETCH DOCUMENTS WITH FULL/HALF DAY CHECK
-#         leave_info = frappe.db.get_value("Leave Application", 
-#             {"employee": ab.employee, "docstatus": ["<", 2], "from_date": ["<=", ab.attendance_date], "to_date": [">=", ab.attendance_date]}, 
-#             ["name", "status", "half_day"], as_dict=True)
-            
-#         arq_info = frappe.db.get_value("Attendance Request", 
-#             {"employee": ab.employee, "docstatus": ["<", 2], "from_date": ab.attendance_date}, 
-#             ["name", "docstatus", "half_day"], as_dict=True)
-
-#         has_leave = bool(leave_info)
-#         # Check if it's a Full Day Leave (half_day is 0)
-#         is_full_leave = bool(has_leave and not leave_info.get("half_day"))
-#         leave_approved = bool(has_leave and leave_info.get("status") == "Approved")
-        
-#         has_arq = bool(arq_info)
-#         is_full_arq = bool(has_arq and not arq_info.get("half_day"))
-#         arq_approved = bool(has_arq and arq_info.get("docstatus") == 1)
-
-#         # RESOLUTION LOGIC
-#         requires_action = True
-        
-#         # 1. If a FULL DAY document is approved, hide it!
-#         if (leave_approved and is_full_leave) or (arq_approved and is_full_arq):
-#             requires_action = False
-#         # 2. If it's a Half Day Attendance and one document is approved, hide it!
-#         elif (leave_approved or arq_approved) and display_hours >= HALF_DAY_THRESHOLD:
-#             requires_action = False
-#         # 3. If BOTH half-day documents are approved, hide it!
-#         elif leave_approved and arq_approved:
-#             requires_action = False
-
-#          # Determine if any existing document is a Full Day document
-#         is_full_day_doc = (has_leave and not leave_info.get("half_day")) or \
-#                          (has_arq and not arq_info.get("half_day"))
-
-#         if requires_action:
-#             # --- PROFESSIONAL REMARK LOGIC (FIXED) ---
-#             l_status = ""
-#             if has_leave:
-#                 l_status = "Leave Approved" if leave_approved else ("Leave in Draft" if leave_info.status=="Draft" else "Leave Awaiting Approval")
-            
-#             a_status = ""
-#             if has_arq:
-#                 a_status = "ARQ Approved" if arq_approved else ("Attendance Request in Draft" if arq_info.docstatus==0 else "ARQ Awaiting Approval")
-
-#             combined = " & ".join(filter(None, [l_status, a_status]))
-            
-#             if not combined:
-#                 # No documents applied yet
-#                 if display_hours == 0:
-#                     remark = "No Checkins: Regularization Required"
-#                 elif display_hours < HALF_DAY_THRESHOLD:
-#                     # Actually Short (e.g. 2.5h)
-#                     remark = f"Short Hours ({display_hours}h): Regularization Required"
-#                 else:
-#                     # Threshold Met (e.g. 5.18h)
-#                     remark = f"Half Day Threshold Met ({display_hours}h): Apply for remaining half"
-
-#             else:
-#                 # Documents exist, handle the "Remaining" message
-#                 suffix = ""
-#                 # FIX: Only show 'Remaining' if the office hours are SHORT (< 4h)
-#                 # If hours are >= 4.0, one Half Day doc is enough, so no suffix needed.
-#                 if display_hours < HALF_DAY_THRESHOLD and not (is_full_leave or is_full_arq) and not (has_leave and has_arq):
-#                     suffix = " (Remaining half pending)"
-#                 remark = f"{combined}{suffix}"
-#             # else:
-#             #     # Documents exist, handle the "Remaining" message
-#             #     suffix = ""
-#             #     # Only show remaining if it's not a full day doc and only one part is applied
-#             #     if not (is_full_leave or is_full_arq) and not (has_leave and has_arq):
-#             #         suffix = " (Remaining half pending)"
-#             #     remark = f"{combined}{suffix}"
-#             result_list.append({
-#                 "date": ab.attendance_date,
-#                 "employee": ab.employee,
-#                 "employee_name": ab.employee_name,
-#                 "shift": ab.shift or "",
-#                 "logs": logs,
-#                 "hours": display_hours,
-#                 "remark": remark,
-#                 "leave_name": leave_info.get("name") if has_leave else None,
-#                 "leave_status": leave_info.get("status") if has_leave else None,
-#                 "arq_name": arq_info.get("name") if has_arq else None,
-#                 "arq_status": "Submitted" if arq_approved else ("Draft" if has_arq else None),
-#                 "is_full_day_doc": is_full_day_doc  # <-- ADD THIS LINE
-#             })
-
-#     return {"data": result_list, "count": len(result_list), "from_date": from_date, "to_date": to_date}
-    
 
 
 # For Management Team auto attendance 13 march
@@ -759,35 +627,10 @@ def mark_management_attendance():
 
 
 
-# from frappe import _
-
-# def clear_attendance_request_conflict(doc, method=None):
-#     """
-#     EXPERT PATH CLEARER:
-#     Cancels existing attendance so the ARQ can overwrite it.
-#     """
-#     # Look for existing attendance (Draft or Submitted)
-#     existing_att = frappe.db.get_value("Attendance", {
-#         "employee": doc.employee,
-#         "attendance_date": doc.from_date,
-#         "docstatus": ["<", 2] 
-#     }, ["name", "docstatus"], as_dict=True)
-
-#     if existing_att:
-#         if existing_att.docstatus == 1:
-#             att_doc = frappe.get_doc("Attendance", existing_att.name)
-#             att_doc.cancel()
-#         else:
-#             frappe.delete_doc("Attendance", existing_att.name)
-        
-#         # CRITICAL: Force DB to save and clear cache 
-#         # so standard HRMS validation sees the record is GONE.
-#         frappe.db.commit()
-#         frappe.clear_cache()
-        
-#         frappe.msgprint(_("Note: Biometric record {0} cleared to allow regularization.").format(existing_att.name))
-
 from frappe import _
+# kept from Beverich
+from frappe.utils import get_first_day, get_last_day, add_months, getdate, add_days, now_datetime
+from frappe.utils import getdate, today, format_date
 
 def clear_attendance_request_conflict(doc, method=None):
     """
@@ -849,7 +692,6 @@ def auto_submit_on_approval(doc, method=None):
     if doc.docstatus == 0 and doc.custom_status == "Approved":
         
         current_user = frappe.session.user
-        
         master_roles = set()
         master_roles.add("System Manager")
         try:
@@ -879,7 +721,6 @@ def auto_submit_on_approval(doc, method=None):
         
         # Add a comment for the audit trail
         frappe.msgprint(frappe._("Attendance Request for {0} has been officially Approved and Submitted.").format(doc.employee_name))
-
 
 def validate_approver_authority(doc, method=None):
     """
@@ -916,12 +757,7 @@ def validate_approver_authority(doc, method=None):
             )
 
 
-
-
-from frappe import _
-from frappe.utils import getdate, today, format_date
-
-# --- HELPERS ---
+# ---- Beverich-only (mobile_app_360ithub) ----
 
 def get_dt_fmt(d):
     """Formats date strictly as DD-MM-YYYY (e.g., 17-04-2026)"""
@@ -939,8 +775,6 @@ def get_employee_email(employee):
     """Fetches employee email from master"""
     return frappe.db.get_value("Employee", employee, "prefered_email") or \
            frappe.db.get_value("Employee", employee, "user_id")
-
-# --- 1. LEAVE TRIGGERS ---
 
 def handle_leave_email_triggers(doc, method=None):
     # Rule: Backdated applications do NOT trigger mail
@@ -975,8 +809,6 @@ def handle_leave_email_triggers(doc, method=None):
         """
         frappe.sendmail(recipients=recipients, subject=subject, message=message, now=True)
 
-# --- 2. ON-DUTY (ARQ) TRIGGERS ---
-
 def handle_arq_email_triggers(doc, method=None):
     if method == "after_insert" and doc.custom_attendance_request_approver:
         approver_name = get_user_full_name(doc.custom_attendance_request_approver)
@@ -991,8 +823,6 @@ def handle_arq_email_triggers(doc, method=None):
             </div>
         """
         frappe.sendmail(recipients=[doc.custom_attendance_request_approver], subject=subject, message=message, now=True)
-
-# --- 3. OT TRIGGERS (FIXED) ---
 
 def handle_ot_email_triggers(doc, method=None):
     # Requirement: Only trigger on Application (after_insert)
@@ -1027,8 +857,6 @@ def handle_ot_email_triggers(doc, method=None):
                 message=message, 
                 now=True
             )
-
-# --- 4. SALARY SLIP TRIGGERS (VERIFIED) ---
 
 def send_salary_slip_with_pdf(doc, method=None):
     """
@@ -1089,56 +917,3 @@ def send_salary_slip_with_pdf(doc, method=None):
     except Exception:
         # Log the error in the 'Error Log' list if it fails
         frappe.log_error(title="Salary Slip Email System Failure", message=frappe.get_traceback())
-
-
-
-@frappe.whitelist()
-def get_upcoming_holidays_filtered():
-    """
-    Returns holidays for the next 10 days:
-    - Excludes all Sundays.
-    - Includes only 1st and 3rd Saturdays.
-    - Includes all other non-weekend holidays (Festivals).
-    """
-    today_date = today()
-
-    holiday_lists = frappe.db.get_value("Holiday List", {"from_date": ["<=", today_date], "to_date": [">=", today_date]}, "name")
-    holiday_list_name = holiday_lists
-    # print("HHHHHHHHHHHHHHHHHHHHHHHoliday List Name:", holiday_list_name)  # Debugging line
-    start_date = today()
-    end_date = add_days(start_date, 10)
-    # print("Start Date:", start_date, "End Date:", end_date)  # Debugging line
-    
-    raw_holidays = frappe.get_all(
-        "Holiday",
-        filters={
-            "parent": holiday_list_name,
-            "holiday_date": ["between", [start_date, end_date]]
-        },
-        fields=["holiday_date", "description"],
-        order_by="holiday_date asc"
-    )
-
-    filtered_list = []
-
-    for h in raw_holidays:
-        dt = getdate(h.holiday_date)
-        day_of_month = dt.day
-        weekday = dt.weekday() # 0=Monday, 5=Saturday, 6=Sunday
-
-        # 1. Strictly Exclude Sunday
-        if weekday == 6:
-            continue
-
-        # 2. Logic for Saturdays
-        if weekday == 5:
-            # Calculate which Saturday of the month it is (1st, 2nd, 3rd, etc.)
-            week_num = (day_of_month - 1) // 7 + 1
-            if week_num in [1, 3]:
-                filtered_list.append(h)
-            continue # Skip 2nd, 4th, or 5th Saturdays
-
-        # 3. Include all other holidays (Labour Day, Festivals, etc.)
-        filtered_list.append(h)
-
-    return filtered_list

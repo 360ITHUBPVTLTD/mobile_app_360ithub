@@ -1,5 +1,5 @@
 import frappe
-from frappe.utils import getdate, cint
+from frappe.utils import getdate, cint, today, add_days, now_datetime
 from calendar import monthrange
 import json
 from datetime import date,datetime,timedelta
@@ -125,54 +125,178 @@ def erp_last_checkin():
 
 
 @frappe.whitelist()
-def checkin_out_for_missed_logs(day = None, month = None, year = None):
-    today = date.today()
+def checkin_out_for_missed_logs(day = None, month = None, year = None, target_date = None):
+    if target_date:
+        target = getdate(target_date)
+    elif year and month and day:
+        target = date(int(year), int(month), int(day))
+    else:
+        # If running in early morning (before 6 AM), process yesterday's completed day
+        now_dt = now_datetime()
+        if now_dt.hour < 6:
+            target = getdate(add_days(today(), -1))
+        else:
+            target = getdate(today())
 
-    if year and month and day:
-        today = date(int(year), int(month), int(day)) 
+    day = target.day
+    month = target.month
+    year = target.year
 
-    day = today.day
-    month = today.month
-    year = today.year
-
-    from_datetime = datetime(year, month, day, 00, 00, 00)
+    from_datetime = datetime(year, month, day, 0, 0, 0)
     to_datetime = datetime(year, month, day, 23, 59, 59)
-    
-    check_logs= frappe.get_all("Employee Checkin",
-                               filters={"time":("between",[from_datetime,to_datetime])},
-                               fields=["employee","log_type","name"],
-                               order_by="time",
-                               )
-    emp_checkins={}
-    for log in check_logs:
 
+    # Pull the day's punches from the eSSL portal first: an OUT may be there that never reached ERP
+    portal_read = sync_portal_punches(target)
+    mobile_app_employees = set(
+        frappe.get_all("Employee", filters={"checkin_method": "Mobile App"}, pluck="name")
+    )
+
+    check_logs = frappe.get_all(
+        "Employee Checkin",
+        filters={
+            "time": ("between", [from_datetime, to_datetime]),
+            "skip_auto_attendance": 0,
+            "system_generated": 0,
+        },
+        fields=[
+            "employee",
+            "log_type",
+            "name",
+            "time",
+            "shift",
+            "shift_start",
+            "shift_end",
+            "shift_actual_start",
+            "shift_actual_end",
+        ],
+        order_by="time asc",
+    )
+    emp_checkins = {}
+    for log in check_logs:
         if log.employee not in emp_checkins:
-            emp_checkins[log.employee]=[]
+            emp_checkins[log.employee] = []
         emp_checkins[log.employee].append(log)
 
     for emp in emp_checkins:
-        if emp_checkins[emp][-1].log_type !="OUT":
-            last_in_log=frappe.get_doc("Employee Checkin",emp_checkins[emp][-1].name)
+        if emp_checkins[emp][-1].log_type != "OUT":
+            # Without the portal the real OUT cannot be ruled out; the next run or a manual run fills it
+            if not portal_read and emp not in mobile_app_employees:
+                continue
+
+            # Don't duplicate if an auto-checkout already exists for this day
+            already_generated = frappe.db.exists(
+                "Employee Checkin",
+                {
+                    "employee": emp,
+                    "time": ("between", [from_datetime, to_datetime]),
+                    "system_generated": 1,
+                    "device_id": "N/A",
+                },
+            )
+            if already_generated:
+                continue
+
+            last_in_log = frappe.get_doc("Employee Checkin", emp_checkins[emp][-1].name)
             one_minute = timedelta(minutes=1)
-            out_time = last_in_log.time + one_minute
+            # Keep the OUT on the same day even when the last IN is just before midnight
+            out_time = min(last_in_log.time + one_minute, to_datetime)
 
             checkin_doc = frappe.get_doc({
-                                        "doctype": "Employee Checkin",
-                                        "employee": last_in_log.employee,
-                                        "log_type": "OUT",
-                                        "time": out_time,
-                                        "shift": last_in_log.shift,
-                                        # "location":last_in_log.location,
-                                        "device_id":"N/A",
-                                        "shift_start":last_in_log.shift_start,
-                                        "shift_end":last_in_log.shift_end,
-                                        "shift_actual_start":last_in_log.shift_actual_start,
-                                        "shift_actual_end":last_in_log.shift_actual_end,
-                                        "system_generated":1,
-                                    })
+                "doctype": "Employee Checkin",
+                "employee": last_in_log.employee,
+                "log_type": "OUT",
+                "time": out_time,
+                "shift": last_in_log.shift,
+                # "location":last_in_log.location,
+                "device_id": "N/A",
+                "shift_start": last_in_log.shift_start,
+                "shift_end": last_in_log.shift_end,
+                "shift_actual_start": last_in_log.shift_actual_start,
+                "shift_actual_end": last_in_log.shift_actual_end,
+                "system_generated": 1,
+            })
             checkin_doc.insert()
 
             frappe.db.commit()
+
+
+def sync_portal_punches(target):
+    """
+    Syncs one day from every eSSL location into Employee Checkin.
+    Returns False if any location could not be read, so no auto checkout is guessed for biometric employees.
+    """
+    from mobile_app_360ithub.custom_employee_checkin import get_sync_locations, sync_essl_logs
+
+    # Beverich: no eSSL portal configured means there is nothing to read, so every open IN is closed as before
+    settings = frappe.get_cached_doc("Mobile App Admin Settings")
+    if not (settings.essl_soap_url or "").strip():
+        return True
+
+    portal_read = True
+    for loc in get_sync_locations():
+        try:
+            result = sync_essl_logs(log_date=str(target), location=loc)
+            if result.get("failed_dates"):
+                portal_read = False
+        except Exception:
+            portal_read = False
+            frappe.log_error(
+                title=f"eSSL Sync Before Auto Checkout Failed: {loc}",
+                message=frappe.get_traceback()
+            )
+
+    if not portal_read:
+        frappe.log_error(
+            title=f"Auto checkout skipped for biometric employees on {target}",
+            message="The eSSL portal could not be read, so missing OUT punches were not filled. "
+                    "Run 'Process Missed Logs' for this date once the portal is reachable."
+        )
+    return portal_read
+
+
+def scheduled_sync_and_auto_checkout():
+    """
+    Cron at 1:30 AM, clear of the HRMS auto attendance job at the top of the hour. Cron jobs run on
+    the default queue with a short timeout, so the portal sync and auto checkout run as one long
+    job: the sync always finishes before any missing OUT is filled.
+    """
+    from mobile_app_360ithub.custom_employee_checkin import ESSL_SYNC_JOB_ID
+
+    frappe.enqueue(
+        "mobile_app_360ithub.custom_attendance.sync_and_auto_checkout",
+        queue="long",
+        timeout=3600,
+        job_id=ESSL_SYNC_JOB_ID,
+        deduplicate=True,
+    )
+
+
+def sync_and_auto_checkout():
+    """Re-checks the last 'Sync Days Back' days (default: yesterday), oldest first."""
+    from mobile_app_360ithub.custom_employee_checkin import recalculate_period
+
+    wait_for_hrms_auto_attendance()
+    days_back = cint(frappe.db.get_single_value("Mobile App Admin Settings", "essl_sync_days_back")) or 1
+    for offset in range(days_back, 0, -1):
+        checkin_out_for_missed_logs(target_date=add_days(today(), -offset))
+
+    # all punches are in now: correct any day marked while they were missing
+    recalculate_period(add_days(today(), -days_back), today(), auto_marked_only=True)
+
+
+def wait_for_hrms_auto_attendance(max_wait_seconds=1200):
+    """
+    HRMS reads a shift's punches once and marks from that list, so punches inserted while it runs
+    are missed. Start syncing only after a running HRMS auto attendance job has finished.
+    """
+    import time
+    from frappe.utils.background_jobs import is_job_enqueued
+    from mobile_app_360ithub.custom_employee_checkin import HRMS_AUTO_ATTENDANCE_JOB_ID
+
+    waited = 0
+    while is_job_enqueued(HRMS_AUTO_ATTENDANCE_JOB_ID) and waited < max_wait_seconds:
+        time.sleep(15)
+        waited += 15
 
 
 
@@ -323,7 +447,7 @@ def auto_present_logic(doc, method):
             doc.status = "Present"
             
             # 4. INSERT COMMENT MANUALLY (More reliable in before_submit)
-            comment_text = _("Attendance automatically updated to <b>Present</b> as per Clarity Admin Settings.")
+            comment_text = _("Attendance automatically updated to <b>Present</b> as per Mobile App Admin Settings.")
             
             # Using manual insert to ensure it stays in the Timeline
             frappe.get_doc({
@@ -355,101 +479,14 @@ def auto_present_logic(doc, method):
 
 
 
-# import frappe
-# from frappe import _
-# from frappe.utils import today, getdate, add_days, get_datetime, now_datetime
-
-# def is_date_a_holiday(employee, process_date):
-#     """Checks if a date is a holiday or before joining."""
-#     emp_details = frappe.db.get_value("Employee", employee, 
-#         ["holiday_list", "company", "date_of_joining"], as_dict=True)
-    
-#     if not emp_details: return False
-#     if emp_details.date_of_joining and getdate(process_date) < getdate(emp_details.date_of_joining):
-#         return True # Skip
-        
-#     h_list = emp_details.holiday_list or frappe.db.get_value("Company", emp_details.company, "default_holiday_list")
-#     if not h_list: return False
-
-#     return frappe.db.exists("Holiday", {"parent": h_list, "holiday_date": process_date})
-
-# def run_daily_auto_attendance():
-#     settings = frappe.get_single("Clarity Admin Settings")
-#     if not settings.auto_mark_attendance or not settings.shift_type:
-#         return
-
-#     shift_name = settings.shift_type
-#     start_date = getattr(settings, "attendance_start_date", None) or add_days(today(), -60) 
-#     curr_date = getdate(start_date)
-#     end_date = getdate(today())
-
-#     while curr_date <= end_date:
-#         process_single_date(curr_date, shift_name)
-#         curr_date = add_days(curr_date, 1)
-
-# def process_single_date(process_date, shift_name):
-#     # 1. Threshold Check for Today
-#     if getdate(process_date) == getdate(today()):
-#         process_after = frappe.db.get_value("Shift Type", shift_name, "process_attendance_after")
-#         if process_after:
-#             threshold_dt = get_datetime(f"{process_date} {process_after}").replace(tzinfo=None)
-#             if now_datetime().replace(tzinfo=None) < threshold_dt:
-#                 return 
-
-#     # 2. Fetch Active Employees
-#     employees = frappe.get_all("Employee", filters={"status": "Active", "default_shift": shift_name}, fields=["name"])
-
-#     for emp in employees:
-#         # A. Holiday Check
-#         if is_date_a_holiday(emp.name, process_date):
-#             continue
-            
-#         # B. Check for existing attendance
-#         if frappe.db.exists("Attendance", {"employee": emp.name, "attendance_date": process_date, "docstatus": ["<", 2]}):
-#             continue
-
-#         # C. Check for Approved Leave Application
-#         leave_app = frappe.get_value("Leave Application", {
-#             "employee": emp.name, 
-#             "docstatus": 1, 
-#             "status": "Approved",
-#             "from_date": ["<=", process_date], 
-#             "to_date": [">=", process_date]
-#         }, ["name", "leave_type", "half_day"], as_dict=True)
-
-#         # D. Determine Status and Create Record
-#         try:
-#             status = "Present"
-#             leave_application = None
-            
-#             if leave_app:
-#                 # If leave exists, status is "On Leave" (or "Half Day" if checked)
-#                 status = "Half Day" if leave_app.half_day else "On Leave"
-#                 leave_application = leave_app.name
-
-#             doc = frappe.get_doc({
-#                 "doctype": "Attendance",
-#                 "employee": emp.name,
-#                 "attendance_date": process_date,
-#                 "status": status,
-#                 "leave_application": leave_application,
-#                 "shift": shift_name,
-#                 "remarks": _("Auto-generated Attendance record.")
-#             })
-#             doc.flags.ignore_permissions = True
-#             doc.insert()
-#             doc.submit()
-#         except Exception:
-#             frappe.log_error(frappe.get_traceback(), _("Auto Attendance Error"))
-
-
-
 
 
 
 import frappe
 from frappe import _
 from frappe.utils import today, getdate, add_days, get_datetime, now_datetime
+# kept from Beverich
+from frappe.utils import getdate, cint
 
 def is_date_a_holiday(employee, process_date):
     """Checks if a date is a holiday or before joining."""
@@ -471,7 +508,7 @@ def run_daily_auto_attendance():
         return
 
     shift_name = settings.shift_type
-    start_date = getattr(settings, "attendance_start_date", None) or add_days(today(), -60) 
+    start_date = getattr(settings, "360_hrms_implementation", None) or add_days(today(), -60) 
     curr_date = getdate(start_date)
     end_date = getdate(today())
 
@@ -537,7 +574,7 @@ def process_single_date(process_date, shift_name):
                 "half_day_status": half_day_status,
                 "leave_application": leave_application,
                 "shift": shift_name,
-                "remarks": _("Auto-marked via Clarity Logic")
+                "remarks": _("Auto-marked by auto attendance")
             })
             doc.flags.ignore_permissions = True
             doc.insert()

@@ -7,7 +7,7 @@ frappe.ui.form.on('Salary Structure Assignment', {
         if(true){
             if(! frm.doc.base){
                 frappe.call({
-                    method: 'clarity_360ithub.custom_employee.get_base_salary',
+                    method: 'mobile_app_360ithub.custom_employee.get_base_salary',
                     args: {
                         employee: frm.doc.employee,
                        

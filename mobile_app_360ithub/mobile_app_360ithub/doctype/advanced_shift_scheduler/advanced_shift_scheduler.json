@@ -1,0 +1,106 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "ADV-SSD-.#####",
+ "creation": "2026-06-26 17:43:16.079036",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "section_break_sete",
+  "start_date",
+  "column_break_yhpq",
+  "end_date",
+  "section_break_fpan",
+  "employees",
+  "rules_html",
+  "rules",
+  "amended_from"
+ ],
+ "fields": [
+  {
+   "fieldname": "section_break_sete",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "amended_from",
+   "fieldtype": "Link",
+   "label": "Amended From",
+   "no_copy": 1,
+   "options": "Advanced Shift Scheduler",
+   "print_hide": 1,
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "start_date",
+   "fieldtype": "Date",
+   "label": "Start Date"
+  },
+  {
+   "fieldname": "column_break_yhpq",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "end_date",
+   "fieldtype": "Date",
+   "label": "End Date"
+  },
+  {
+   "fieldname": "section_break_fpan",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "employees",
+   "fieldtype": "Table",
+   "label": "Employees",
+   "options": "Shift Scheduler Employee"
+  },
+  {
+   "fieldname": "rules",
+   "fieldtype": "Table",
+   "hidden": 1,
+   "label": "Rules",
+   "options": "Shift Scheduler Rule"
+  },
+  {
+   "fieldname": "rules_html",
+   "fieldtype": "HTML",
+   "label": "Rules HTML"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "is_submittable": 1,
+ "links": [
+  {
+   "link_doctype": "Shift Assignment",
+   "link_fieldname": "custom_advanced_shift_schedule"
+  }
+ ],
+ "modified": "2026-07-17 10:37:20.230777",
+ "modified_by": "Administrator",
+ "module": "Mobile App 360Ithub",
+ "name": "Advanced Shift Scheduler",
+ "naming_rule": "Expression",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "submit": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

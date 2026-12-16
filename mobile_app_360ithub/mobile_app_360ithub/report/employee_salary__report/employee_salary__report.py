@@ -236,7 +236,11 @@ def employee_data(filters):
         else:
             emp_leave_bal[i.employee][i.leave_type] = (i.leaves_allocated, i.leaves_taken)
 
-    professional_tax_applicable = frappe.get_single_value("Mobile App Admin Settings", "professional_tax_applicable")
+    try:
+        professional_tax_applicable = frappe.get_single_value("Mobile App Admin Settings", "professional_tax_applicable")
+    except Exception:
+        # Fallback to 0 or False if the setting doesn't exist yet
+        professional_tax_applicable = 0
 
     for emp in emp_list:
         data_row = {
@@ -495,7 +499,7 @@ def employee_data(filters):
 #         else:
 #             emp_leave_bal[i.employee][i.leave_type]=(i.leaves_allocated,i.leaves_taken)
 #     # print("leave_emp_map",emp_leave_bal)
-#     professional_tax_applicable = frappe.get_single_value("Clarity App Setting", "professional_tax_applicable")
+#     professional_tax_applicable = frappe.get_single_value("Mobile App Admin Settings", "professional_tax_applicable")
 
 #     for emp in emp_list:
 
@@ -1153,7 +1157,7 @@ def get_leave_ledger_entries(
 #         else:
 #             emp_leave_bal[i.employee][i.leave_type]=(i.leaves_allocated,i.leaves_taken)
 #     # print("leave_emp_map",emp_leave_bal)
-#     professional_tax_applicable = frappe.get_single_value("Clarity App Setting", "professional_tax_applicable")
+#     professional_tax_applicable = frappe.get_single_value("Mobile App Admin Settings", "professional_tax_applicable")
 
 #     for emp in emp_list:
 
